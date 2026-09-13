@@ -123,6 +123,26 @@ export class VrRig {
     this.loggedFirstFrame = false;
     console.info(`[vr] renderer bound in ${Math.round(this.enteredAt - t0)}ms, `
       + `${this.renderer.info.programs?.length ?? '?'} programs cached`);
+    /**
+     * Second black-box tier, added after the 2026-09-13 retest. The timeline
+     * proved the session dies ~0.1s after bind WITHOUT ONE FRAME — before any
+     * of this project's code runs. That stage is the browser↔OpenXR handshake,
+     * and the only app-side facts that can influence it are the ones logged
+     * here: which composition path three chose (XRWebGLLayer vs projection
+     * layers), the framebuffer it allocated, and the features the runtime
+     * actually granted. `visibilitychange` is logged because a session the
+     * runtime is about to kill often passes through 'hidden' first, and the
+     * order of that against 'end' distinguishes runtime-kill from page-kill.
+     */
+    const s = session as XRSession & { enabledFeatures?: string[] };
+    const bl = session.renderState.baseLayer;
+    console.info(`[vr] features=[${s.enabledFeatures?.join(', ') ?? 'unavailable'}], `
+      + `path=${bl ? `XRWebGLLayer ${bl.framebufferWidth}x${bl.framebufferHeight}` : 'projection layers'}, `
+      + `visibility=${session.visibilityState}`);
+    session.addEventListener('visibilitychange', () => {
+      console.info(`[vr] visibility -> ${session.visibilityState} at `
+        + `${Math.round(performance.now() - this.enteredAt)}ms after bind`);
+    });
 
     for (let i = 0; i < 2; i++) {
       const c = this.renderer.xr.getController(i);
