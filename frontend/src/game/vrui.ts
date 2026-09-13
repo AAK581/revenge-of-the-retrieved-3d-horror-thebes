@@ -33,6 +33,9 @@
  */
 import * as THREE from 'three';
 
+/** The unit laser's rest direction; `drawRay` rotates it onto the real ray. */
+const LASER_FWD = new THREE.Vector3(0, 0, -1);
+
 /** Ember, bone and ash — the same tokens `game.css` uses. */
 const BONE = '#d9cfc2';
 const ASH = '#6d635a';
@@ -654,7 +657,7 @@ export class UILayer {
   private hoverU = 0;
   private hoverIsSlider = false;
   private dragging: string | null = null;
-  private laser: THREE.Line;
+  private laser: THREE.Mesh<THREE.BoxGeometry, THREE.MeshBasicMaterial>;
   private reticle: THREE.Mesh;
   private hoverId: string | null = null;
   private hoverPanel: Panel | null = null;
@@ -662,26 +665,33 @@ export class UILayer {
   private rayActive = false;
 
   constructor() {
-    const geo = new THREE.BufferGeometry().setFromPoints([
-      new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -1),
-    ]);
-    this.laser = new THREE.Line(
-      geo,
-      new THREE.LineBasicMaterial({ color: 0xc8330f, transparent: true, opacity: 0.55, fog: false, toneMapped: false }),
+    /**
+     * The laser is a THIN BOX, not a THREE.Line — and that is a finding, not
+     * a style choice. The Line version was invisible in the headset AND in
+     * every headless capture, through three independent fix attempts:
+     * frustumCulled off, per-frame `setFromPoints` replaced with a pure
+     * transform pose, material forced to opacity 1 / depthTest false. Each
+     * time the draw call was demonstrably issued (`renderer.info.render.lines`
+     * counted it, `gl.getError()` clean) and zero pixels landed, on
+     * swiftshader and on the player's NVIDIA/ANGLE alike. Meshes in this same
+     * pass render flawlessly — panels, reticle, wands — so the beam is now
+     * made of the primitive that works. A box is also simply better in a
+     * headset: a 1px GL line is a shimmering thread at stereo resolutions,
+     * where 4mm of geometry reads as a beam and scales with distance.
+     *
+     * Unit length along -Z with the origin at one end (the translate), so
+     * `drawRay` poses it with position + quaternion and stretches scale.z to
+     * the hit distance.
+     */
+    this.laser = new THREE.Mesh(
+      new THREE.BoxGeometry(0.004, 0.004, 1).translate(0, 0, -0.5),
+      new THREE.MeshBasicMaterial({
+        color: 0xc8330f, transparent: true, opacity: 0.5,
+        fog: false, toneMapped: false, depthWrite: false,
+      }),
     );
     this.laser.visible = false;
     this.laser.renderOrder = 11;
-    /**
-     * NOT an optimisation flag — the laser was invisible in the headset
-     * without it. `drawRay` rewrites the line's vertices in WORLD SPACE every
-     * frame while the object itself never moves, so its bounding sphere stays
-     * where the constructor's two points put it: at the world origin. The
-     * player stands tens of metres from the origin, the stale sphere leaves
-     * the frustum, and three culls the line — permanently, silently. The
-     * reticle survives the same pass because it moves by `position`, which
-     * carries its bounds with it; culling is disabled there too anyway, since
-     * a UI pointer must never be the frustum's problem.
-     */
     this.laser.frustumCulled = false;
     this.scene.add(this.laser);
 
@@ -798,18 +808,35 @@ export class UILayer {
     panel?.setHover(id);
   }
 
+  /**
+   * The laser is a UNIT line posed by TRANSFORM, never by vertex writes.
+   *
+   * The first version called `geometry.setFromPoints` every frame, and in the
+   * headset the laser simply did not exist — while a stray red segment hung in
+   * the world where stale coordinates put it. Measured on the static build
+   * (tools session 2026-09-13): the draw call was issued (`info.render.lines`
+   * counted it), GL reported no error, `needsUpdate` was set — and the
+   * rasterized vertices were still old data; the GPU-side buffer never took
+   * the update. Rather than fight whatever swallows attribute uploads on this
+   * path, the geometry is now immutable — (0,0,0)→(0,0,-1) forever — and the
+   * OBJECT carries origin (position), direction (quaternion) and length
+   * (scale.z). That is the mechanism the reticle has used all along, and the
+   * reticle never failed.
+   */
   private drawRay(point: THREE.Vector3 | null) {
     const origin = this.raycaster.ray.origin;
+    const dir = this.raycaster.ray.direction;
+    const end = point ?? origin.clone().addScaledVector(dir, 3);
+    const len = origin.distanceTo(end);
+    this.laser.position.copy(origin);
+    this.laser.quaternion.setFromUnitVectors(LASER_FWD, dir);
+    this.laser.scale.set(1, 1, len);
+    this.laser.visible = len > 1e-4;
     if (!point) {
-      const far = origin.clone().addScaledVector(this.raycaster.ray.direction, 3);
-      this.laser.geometry.setFromPoints([origin, far]);
-      this.laser.visible = true;
       this.reticle.visible = false;
       return;
     }
-    this.laser.geometry.setFromPoints([origin, point]);
-    this.laser.visible = true;
-    this.reticle.position.copy(point).addScaledVector(this.raycaster.ray.direction, -0.004);
+    this.reticle.position.copy(point).addScaledVector(dir, -0.004);
     this.reticle.lookAt(origin);
     this.reticle.visible = true;
   }
