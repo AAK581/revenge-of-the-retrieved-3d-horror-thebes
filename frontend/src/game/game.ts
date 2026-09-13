@@ -1380,7 +1380,7 @@ export class Game {
       this.gemLights[i].intensity = 0;
     }
 
-    this.events.onGems(0, this.gems.length);
+    this.emitGems(0);
 
     /**
      * Put the door IN A WALL, not in the middle of the corridor.
@@ -1842,7 +1842,7 @@ export class Game {
     this.gemsCollected = 0;
     this.doorUnlocked = false;
     this.gateePlayed = false;
-    this.events.onGems(0, this.gems.length);
+    this.emitGems(0);
     // Same guard as unlockDoor(): Retry can be clicked before the door exists.
     if (this.door) {
       // Nothing to reset on the mesh itself: the door's lock state is carried by
@@ -2013,7 +2013,24 @@ export class Game {
     this.renderer.xr.enabled = true;
   }
 
-  async exitVR() { await this.vr?.exit(); }
+  /**
+   * Logged loudly at both ends, because "Exit VR left me in a void" is
+   * indistinguishable, from inside a headset, between our session not ending
+   * and SteamVR failing to take the compositor back (a known Chromium×SteamVR
+   * fault family — crbug 40859047 is sessions breaking after the first). The
+   * console timeline settles whose fault the void is: `exit requested` →
+   * `session.end() resolved` → `[vr] session ended …` means the hand-back is
+   * SteamVR's problem, not this page's.
+   */
+  async exitVR() {
+    console.info('[vr] exit requested');
+    try {
+      await this.vr?.exit();
+      console.info('[vr] session.end() resolved');
+    } catch (err) {
+      console.warn('[vr] session.end() rejected:', err);
+    }
+  }
 
   private vrWarm: Promise<void> | null = null;
 
@@ -2072,6 +2089,22 @@ export class Game {
   }
 
   /**
+   * Every gem event goes through here so BOTH huds hear it. The flat HUD is
+   * React state fed by `events.onGems`; the in-world tally is a canvas
+   * texture that only redraws when its screen is rebuilt — and it was only
+   * rebuilt on phase changes, so the first VR play-through collected gems
+   * against a counter frozen at zero.
+   */
+  private emitGems(got: number) {
+    this.events.onGems(got, this.gems.length);
+    if (!this.ui || !this.vr?.active) return;
+    this.uiState.gemsGot = this.gemsCollected;
+    this.uiState.gemsTotal = this.gems.length;
+    this.uiState.depth = this.depth;
+    if (this.uiScreen === 'hud' && this.ui.panels.length) this.setVrUiScreen('hud');
+  }
+
+  /**
    * Map game phase onto the in-world panel that should be showing.
    *
    * The DOM overlays keep doing their job on the flat page; this is their
@@ -2092,7 +2125,19 @@ export class Game {
      * moment the whole game builds toward, silently didn't exist in VR.
      */
     this.ensureVrScare();
-    if (this.vrScare) this.vrScare.visible = this.phase === 'caught';
+    /**
+     * Visible through 'gameover' too, not just the 'caught' beat — the flat
+     * scare keeps billyScare.png ON SCREEN behind the end window
+     * (`overlay--scare is-settled` settles the window over the image and
+     * never removes it). The first cut hid the quad at 'gameover' and the
+     * player reported the jumpscare "appears for a split second then
+     * disappears". The quad draws BEFORE the panels (renderOrder 5 vs 10, no
+     * depth write), so the death panel settles over Billy exactly as the
+     * flat window does.
+     */
+    if (this.vrScare) {
+      this.vrScare.visible = this.phase === 'caught' || this.phase === 'gameover';
+    }
 
     const screen: vrscreens.ScreenName | null =
       this.phase === 'menu' ? 'menu'
@@ -2126,9 +2171,9 @@ export class Game {
    *
    * Head-locked is the point — a jumpscare the player can look away from is
    * not one. 2.4m×1.835m (the image's own 816:624 aspect) at 1m fills
-   * roughly 100° of view. It renders in the UI pass: unlit, ungraded, over
-   * everything (`depthTest:false`, renderOrder above the panels), exactly as
-   * the DOM overlay it replaces was composited over the flat frame.
+   * roughly 100° of view. It renders in the UI pass: unlit, ungraded,
+   * ignoring world depth (`depthTest:false`) but drawn BEFORE the panels so
+   * the death window can settle over it, as the flat overlay stack does.
    */
   private vrScare: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial> | null = null;
 
@@ -2143,7 +2188,10 @@ export class Game {
         depthTest: false, depthWrite: false,
       }),
     );
-    m.renderOrder = 20;
+    // BEFORE the panels (10): during 'caught' there are no panels and Billy
+    // owns the view; on 'gameover' the death panel draws over him, exactly
+    // as the flat end window settles over the scare image.
+    m.renderOrder = 5;
     m.frustumCulled = false;
     m.visible = false;
     this.ui.scene.add(m);
@@ -3187,7 +3235,7 @@ export class Game {
         if (taken) taken.visible = false;
         this.gemsCollected++;
         this.audio.play('gem', { volume: 0.9 });
-        this.events.onGems(this.gemsCollected, this.gems.length);
+        this.emitGems(this.gemsCollected);
         if (this.gemsCollected >= this.gems.length) this.unlockDoor();
       }
     }
@@ -4104,7 +4152,7 @@ export class Game {
     // The way you came in, standing behind you, ready to shut.
     this.buildArrivalDoor();
 
-    this.events.onGems(0, this.gems.length);
+    this.emitGems(0);
   }
 
   /**
@@ -4637,7 +4685,7 @@ export class Game {
       if (lit) lit.intensity = 0;
       this.gemsCollected++;
     }
-    this.events.onGems(this.gemsCollected, this.gems.length);
+    this.emitGems(this.gemsCollected);
     if (this.gemsCollected >= this.gems.length) this.unlockDoor();
     return this.gemsCollected;
   }
