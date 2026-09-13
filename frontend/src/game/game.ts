@@ -763,6 +763,8 @@ export class Game {
       // the world and renders over the flat game.
       this.ui?.clear();
       this.ui?.clearRay();
+      // The DOM scare takes over on the flat page the moment overlays return.
+      if (this.vrScare) this.vrScare.visible = false;
       this.onVrEnd?.();
       this.syncVrScreens();
     };
@@ -1902,6 +1904,19 @@ export class Game {
    */
   onVrEnd: (() => void) | null = null;
 
+  /**
+   * Retry / Home from the in-world death and pause screens. Routed to the
+   * React layer because those actions are not just `restart()`: Retry clears
+   * the scare beat and re-applies volume; Home additionally resets depth,
+   * banks and CLOSES the run (`abandonRun`), and refreshes the board — all of
+   * which lives in hooks the game cannot see. Same division of labour as
+   * `setIdentity` and `onRequestBoard`. First headset play-through found the
+   * gap: he caught the player, the death panel appeared, and Retry and Home
+   * simply did nothing — the selects fired into a handler list that had never
+   * heard of them.
+   */
+  onRunAction: ((action: 'retry' | 'home') => void) | null = null;
+
   setBoard(rows: vrscreens.ScoreRow[]) {
     this.uiState.scores = rows;
     this.uiState.boardLoading = false;
@@ -2068,9 +2083,21 @@ export class Game {
     this.uiState.gemsTotal = this.gems.length;
     this.uiState.depth = this.depth;
 
+    /**
+     * 'caught' maps to NO panel — the scare quad owns that second. The flat
+     * game shows billyScare.png and reveals the end window a beat later
+     * (`catchPlayer`'s wall-clock timer promotes caught→gameover); the first
+     * VR death skipped straight to a menu because the DOM scare is hidden
+     * in-session and nothing in-world replaced it — the jumpscare, the one
+     * moment the whole game builds toward, silently didn't exist in VR.
+     */
+    this.ensureVrScare();
+    if (this.vrScare) this.vrScare.visible = this.phase === 'caught';
+
     const screen: vrscreens.ScreenName | null =
       this.phase === 'menu' ? 'menu'
-      : this.phase === 'caught' || this.phase === 'gameover' ? 'death'
+      : this.phase === 'gameover' ? 'death'
+      : this.phase === 'caught' ? null
       : this.phase === 'transition' ? 'loop'
       : this.phase === 'playing' ? (this.paused ? 'pause' : 'hud')
       : null;
@@ -2092,6 +2119,47 @@ export class Game {
     if (screen === null) { this.ui.clear(); return; }
     if (screen === this.uiScreen && this.ui.panels.length) return;
     this.setVrUiScreen(screen);
+  }
+
+  /**
+   * The in-world jumpscare: billyScare.png on a head-locked quad.
+   *
+   * Head-locked is the point — a jumpscare the player can look away from is
+   * not one. 2.4m×1.835m (the image's own 816:624 aspect) at 1m fills
+   * roughly 100° of view. It renders in the UI pass: unlit, ungraded, over
+   * everything (`depthTest:false`, renderOrder above the panels), exactly as
+   * the DOM overlay it replaces was composited over the flat frame.
+   */
+  private vrScare: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial> | null = null;
+
+  private ensureVrScare() {
+    if (this.vrScare || !this.ui) return;
+    const tex = new THREE.TextureLoader().load(`${ASSETS}images/billyScare.png`);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const m = new THREE.Mesh(
+      new THREE.PlaneGeometry(2.4, 1.835),
+      new THREE.MeshBasicMaterial({
+        map: tex, fog: false, toneMapped: false,
+        depthTest: false, depthWrite: false,
+      }),
+    );
+    m.renderOrder = 20;
+    m.frustumCulled = false;
+    m.visible = false;
+    this.ui.scene.add(m);
+    this.vrScare = m;
+  }
+
+  private placeVrScare() {
+    if (!this.vrScare?.visible) return;
+    this.camera.updateWorldMatrix(true, false);
+    const pos = new THREE.Vector3();
+    const quat = new THREE.Quaternion();
+    this.camera.matrixWorld.decompose(pos, quat, SPEC_SCALE);
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(quat);
+    this.vrScare.position.copy(pos).addScaledVector(fwd, 1.0);
+    this.vrScare.quaternion.copy(quat);
+    this.vrScare.updateMatrixWorld(true);
   }
 
   private wireVrUiSelect() {
@@ -2118,6 +2186,20 @@ export class Game {
        */
       if (id === 'leave-vr') void this.exitVR();
       if (id === 'stay' || id === 'close') this.syncVrScreens();
+      // Death screen and the pause screen's Restart. 'restart' shares Retry's
+      // semantics deliberately: both mean "this maze again, depth kept".
+      if (id === 'retry' || id === 'restart') this.onRunAction?.('retry');
+      if (id === 'home') {
+        this.onRunAction?.('home');
+        /**
+         * Home leaves the game in 'playing' with the flat DOM menu asserted
+         * over it — a UI-layer state the phase map cannot express. In VR the
+         * DOM is invisible, so the in-world menu is asserted the same way,
+         * AFTER the handler (which synchronously restarts and re-syncs to the
+         * HUD underneath us).
+         */
+        this.setVrUiScreen('menu');
+      }
     };
     this.ui.onSlide = (id, v) => {
       if (id === 'volume') { this.uiState.volume = v; this.setMasterVolume(v); }
@@ -2141,6 +2223,7 @@ export class Game {
 
     if (!this.ui) return;
     this.placeVrPanels();
+    this.placeVrScare();
     const ray = this.vr.pointerRay();
     if (ray) {
       this.ui.setRay(ray.origin, ray.direction);

@@ -586,6 +586,15 @@ export default function GameCanvas() {
     // overlays have to come back, or the player takes the headset off to a
     // monitor showing nothing but the world.
     game.onVrEnd = () => setInVr(false);
+    // Retry/Home from the in-world death and pause screens — the same
+    // handlers the DOM buttons call, so score banking, depth reset and the
+    // run lifecycle stay identical between flat and VR deaths.
+    game.onRunAction = (action) => {
+      const h = runActionRef.current;
+      if (!h) return;
+      if (action === 'retry') void h.retry();
+      else h.goHome();
+    };
     game.onRequestBoard = () => {
       getHighScores()
         .then((scores) => game.setBoard(scores.map((s, i) => ({
@@ -845,6 +854,14 @@ export default function GameCanvas() {
     await lock();
   }, [applyVolume, lock, clearScareBeat]);
 
+  /**
+   * Latest retry/home handlers for the game's in-world buttons. A ref, not a
+   * re-wire: `onRunAction` is attached once at game creation, and these
+   * callbacks are recreated whenever their hook deps change — the game must
+   * always call the CURRENT pair, not the pair from the render it was born in.
+   */
+  const runActionRef = useRef<{ retry: () => Promise<void>; goHome: () => void } | null>(null);
+
   const goHome = useCallback(() => {
     clearScareBeat();
     setPaused(false);
@@ -866,6 +883,7 @@ export default function GameCanvas() {
     setPhase('menu');
     document.exitPointerLock?.();
   }, [clearScareBeat]);
+  runActionRef.current = { retry, goHome };
 
   /**
    * Bank the score when he catches you.
