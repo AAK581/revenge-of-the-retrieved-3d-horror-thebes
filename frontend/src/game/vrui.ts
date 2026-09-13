@@ -671,6 +671,18 @@ export class UILayer {
     );
     this.laser.visible = false;
     this.laser.renderOrder = 11;
+    /**
+     * NOT an optimisation flag — the laser was invisible in the headset
+     * without it. `drawRay` rewrites the line's vertices in WORLD SPACE every
+     * frame while the object itself never moves, so its bounding sphere stays
+     * where the constructor's two points put it: at the world origin. The
+     * player stands tens of metres from the origin, the stale sphere leaves
+     * the frustum, and three culls the line — permanently, silently. The
+     * reticle survives the same pass because it moves by `position`, which
+     * carries its bounds with it; culling is disabled there too anyway, since
+     * a UI pointer must never be the frustum's problem.
+     */
+    this.laser.frustumCulled = false;
     this.scene.add(this.laser);
 
     this.reticle = new THREE.Mesh(
@@ -679,6 +691,7 @@ export class UILayer {
     );
     this.reticle.visible = false;
     this.reticle.renderOrder = 12;
+    this.reticle.frustumCulled = false;
     this.scene.add(this.reticle);
   }
 

@@ -757,7 +757,15 @@ export class Game {
     applyElevationFog(this.scene);
     this.post = buildPost(this.renderer, this.scene, this.camera, CFG.render.post);
     this.vr = new VrRig(this.renderer, this.camera, this.player);
-    this.vr.onEnd = () => this.syncVrScreens();
+    this.vr.onEnd = () => {
+      // The panels must not outlive the session: syncVrScreens early-returns
+      // once vr is inactive, so without this the last screen stays parked in
+      // the world and renders over the flat game.
+      this.ui?.clear();
+      this.ui?.clearRay();
+      this.onVrEnd?.();
+      this.syncVrScreens();
+    };
     this.initVrUiPreview();
     this.onResize();
 
@@ -1886,6 +1894,14 @@ export class Game {
    */
   onRequestBoard: (() => void) | null = null;
 
+  /**
+   * Fired when the immersive session ends, however it ends — the in-world
+   * Exit VR button, the headset's system menu, or the runtime dying. The React
+   * layer uses it to bring the DOM overlays back; they are hidden during a
+   * session so the spectator mirror is actually visible on the monitor.
+   */
+  onVrEnd: (() => void) | null = null;
+
   setBoard(rows: vrscreens.ScoreRow[]) {
     this.uiState.scores = rows;
     this.uiState.boardLoading = false;
@@ -1919,6 +1935,9 @@ export class Game {
       this.settleVrPose();
       // The UI layer is the only menu surface once the DOM is invisible.
       if (!this.ui) this.ui = new UILayer();
+      // The wands render in the UI pass, not the main scene — see the comment
+      // in VrRig's constructor for why (pass ordering vs physical layering).
+      if (this.vr.hands.parent !== this.ui.scene) this.ui.scene.add(this.vr.hands);
       this.wireVrUiSelect();
       this.syncVrScreens();
     }

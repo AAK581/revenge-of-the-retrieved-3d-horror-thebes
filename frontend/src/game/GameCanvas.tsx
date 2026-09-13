@@ -300,11 +300,20 @@ export default function GameCanvas() {
   const authNameRef = useRef<string | null>(null);
   authNameRef.current = auth.displayName || null;
 
+  /**
+   * True while an immersive session owns the head. The DOM overlays are hidden
+   * for its duration: the canvas carries the spectator mirror, and the third
+   * headset session established that the opaque menu overlay was sitting on
+   * top of a mirror that had been rendering all along.
+   */
+  const [inVr, setInVr] = useState(false);
+
   const enterVR = useCallback(async () => {
     const game = gameRef.current;
     if (!game) return;
     try {
-      await game.enterVR();
+      const ok = await game.enterVR();
+      setInVr(!!ok);
     } catch (err) {
       // A refused or unavailable session is a normal outcome, not a crash: the
       // headset may be asleep, in use, or the user may simply have dismissed the
@@ -573,6 +582,10 @@ export default function GameCanvas() {
      * construction and must not freeze the identity of that moment — the "you"
      * highlight follows whoever is signed in at fetch time.
      */
+    // However the session ends — Exit VR button, system menu, runtime — the
+    // overlays have to come back, or the player takes the headset off to a
+    // monitor showing nothing but the world.
+    game.onVrEnd = () => setInVr(false);
     game.onRequestBoard = () => {
       getHighScores()
         .then((scores) => game.setBoard(scores.map((s, i) => ({
@@ -882,7 +895,7 @@ export default function GameCanvas() {
    * which a player can see the loading screen hand over, which is exactly why
    * the old one registered as never having happened.
    */
-  const showMenu = phase === 'menu' && plate !== 'held';
+  const showMenu = phase === 'menu' && plate !== 'held' && !inVr;
 
   /**
    * Image URLs handed to CSS as custom properties, RELATIVE to the bundle.
@@ -1144,7 +1157,7 @@ export default function GameCanvas() {
         </div>
       )}
 
-      {paused && phase === 'playing' && (
+      {paused && phase === 'playing' && !inVr && (
         <div className="overlay overlay--pause">
           <div className="pause-inner plank">
             <h2 className="pause-title">Paused</h2>
@@ -1197,7 +1210,7 @@ export default function GameCanvas() {
         </div>
       )}
 
-      {isDead && (
+      {isDead && !inVr && (
         <div className={`overlay overlay--scare${showEndWindow ? ' is-settled' : ''}`}>
           {/* The field the photograph is pinned to. billyScare.png is 816x624
               letterboxed into a 16:9 viewport, so without this the left and
@@ -1227,7 +1240,7 @@ export default function GameCanvas() {
         </div>
       )}
 
-      {phase === 'won' && (
+      {phase === 'won' && !inVr && (
         <div className="overlay overlay--win">
           <div className="end-field" aria-hidden="true" />
           <img src={`${ASSETS}images/son.png`} alt="" className="win-img" />

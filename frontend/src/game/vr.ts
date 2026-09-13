@@ -133,14 +133,34 @@ export class VrRig {
         if (this.hand.right === c) this.hand.right = null;
         console.info(`[vr] controller ${i} disconnected`);
       });
-      c.add(this.buildWand());
       // Parented to the rig root, NOT the scene: the hands travel with the body
       // when the stick moves it and swing with it when it snap-turns, exactly
       // as the camera does.
       this.player.yawObject.add(c);
       this.controllers.push(c);
+
+      /**
+       * The wand mesh is NOT a child of the controller. Controllers live in
+       * the main scene, and the UI pass clears depth and composites after it —
+       * so a wand in the main scene is painted over by any panel it overlaps,
+       * which the second headset session reported as hands vanishing behind
+       * the menu. The wands live in `hands` (added to the UI LAYER's scene by
+       * `Game.enterVR`) and mirror the controllers' world matrices each frame:
+       * drawn in the same pass as the panels, a hand in front of a panel
+       * depth-tests in front of it and a hand reached past it correctly slips
+       * behind — physical layering instead of pass ordering.
+       */
+      const w = this.buildWand();
+      w.matrixAutoUpdate = false;
+      w.visible = false;
+      this.hands.add(w);
+      this.wands.push(w);
     }
   }
+
+  /** Wand meshes for the UI pass. `Game` parents this into the UI layer's scene. */
+  readonly hands = new THREE.Group();
+  private wands: THREE.Group[] = [];
 
   /**
    * The visible hand: a short dark handle with an ember coal at the tip. Kept
@@ -163,6 +183,9 @@ export class VrRig {
     );
     tip.position.z = -0.025;
     g.add(tip);
+    // After the panels (renderOrder 10) and the pointer (11/12); depth decides
+    // hand-vs-panel, order only guarantees the pass has the panels down first.
+    for (const m of [handle, tip]) m.renderOrder = 13;
     return g;
   }
 
@@ -217,6 +240,7 @@ export class VrRig {
     // is not "ungraded", it is an 11% white disc with no texture in it.
     setVrGrade(this.renderer, true);
     this.tunnel.visible = true;
+    this.hands.visible = true;
     this.active = true;
 
     session.addEventListener('end', () => this.cleanup(), { once: true });
@@ -236,6 +260,7 @@ export class VrRig {
     this.session = null;
     this.active = false;
     this.tunnel.visible = false;
+    this.hands.visible = false;
     this.tunnelAmount = 0;
     setVrGrade(this.renderer, false);
     this.player.setVR(false);
@@ -295,6 +320,17 @@ export class VrRig {
   update(dt: number): VrMove {
     this.move = { forward: 0, strafe: 0, sprint: false };
     if (!this.active) return this.move;
+
+    // Mirror each controller's world pose onto its UI-pass wand. Visibility
+    // rides along, so an untracked hand shows nothing rather than a wand
+    // frozen at its last pose.
+    for (let i = 0; i < this.controllers.length; i++) {
+      const c = this.controllers[i], w = this.wands[i];
+      if (!w) continue;
+      c.updateWorldMatrix(true, false);
+      w.matrix.copy(c.matrixWorld);
+      w.visible = c.visible;
+    }
 
     if (!this.loggedFirstFrame) {
       this.loggedFirstFrame = true;
