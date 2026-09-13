@@ -293,7 +293,18 @@ export class VrRig {
   private rayOf(c: THREE.XRTargetRaySpace) {
     const origin = new THREE.Vector3();
     const direction = new THREE.Vector3(0, 0, -1);
-    c.updateWorldMatrix(true, false);
+    /**
+     * Composed EXPLICITLY, not via `updateWorldMatrix` — which, for a
+     * `matrixAutoUpdate=false` object (every XR space), recomputes the world
+     * matrix only while `matrixWorldNeedsUpdate` happens to be set. three's
+     * `WebXRController.update` does set it each pose write, so the lazy call
+     * worked in-session — but only by that coincidence, and anything driving
+     * the controller matrix by hand (the vr-sim harness, a future replay rig)
+     * got a matrixWorld frozen at the rig origin: a ray from the FLOOR.
+     */
+    c.parent?.updateWorldMatrix(true, false);
+    if (c.parent) c.matrixWorld.multiplyMatrices(c.parent.matrixWorld, c.matrix);
+    else c.matrixWorld.copy(c.matrix);
     origin.setFromMatrixPosition(c.matrixWorld);
     direction.transformDirection(c.matrixWorld);
     return { origin, direction };
@@ -323,11 +334,13 @@ export class VrRig {
 
     // Mirror each controller's world pose onto its UI-pass wand. Visibility
     // rides along, so an untracked hand shows nothing rather than a wand
-    // frozen at its last pose.
+    // frozen at its last pose. World matrix composed explicitly for the same
+    // reason as in `rayOf` — see the comment there.
     for (let i = 0; i < this.controllers.length; i++) {
       const c = this.controllers[i], w = this.wands[i];
       if (!w) continue;
-      c.updateWorldMatrix(true, false);
+      c.parent?.updateWorldMatrix(true, false);
+      if (c.parent) c.matrixWorld.multiplyMatrices(c.parent.matrixWorld, c.matrix);
       w.matrix.copy(c.matrixWorld);
       w.visible = c.visible;
     }

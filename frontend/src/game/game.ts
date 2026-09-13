@@ -2323,6 +2323,22 @@ export class Game {
    * here should be read as the shipping behaviour.
    */
   private updateVrUiPreview() {
+    /**
+     * Guarded on the PREVIEW being mounted, not on the ui existing — and this
+     * guard was the fifth headset round's bug, live through every previous
+     * one. The preview predates real sessions, from when `this.ui` could only
+     * exist under `?vrui=1`; once `enterVR` began creating the ui for real
+     * sessions, this ran EVERY VR FRAME: it re-head-locked the panels onto
+     * the camera (stomping `placeVrPanels`' world anchor a few lines after it
+     * ran — "the menu is at a static distance in front of me") and overrode
+     * the wand's ray with a camera-centred `rayFromMouse` ("the laser is
+     * emitted from the headset", lights in the eyes, hover pinned to the
+     * middle of wherever the head pointed). The wand ray was computed
+     * correctly every frame and then overwritten before render. Caught by
+     * `tools/vr-sim-check.mjs`, whose laser-origin assertion measured
+     * dCam=0.000 — the beam posed exactly at the camera.
+     */
+    if (!this.uiCleanup || this.vr?.active) return;
     if (!this.ui) return;
     this.camera.updateWorldMatrix(true, false);
     const pos = new THREE.Vector3();
