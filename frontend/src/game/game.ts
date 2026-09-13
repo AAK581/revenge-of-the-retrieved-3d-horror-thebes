@@ -76,6 +76,8 @@ const ASSETS = 'assets/';
  */
 const BEAM_POS = new THREE.Vector3();
 const BEAM_DIR = new THREE.Vector3();
+/** Scratch for the spectator camera's matrix decompose — the scale is discarded. */
+const SPEC_SCALE = new THREE.Vector3();
 
 /**
  * Soften the punctual-light distance falloff so the torch's near field cannot
@@ -1942,6 +1944,41 @@ export class Game {
     }
   }
 
+  /**
+   * Mirror the in-headset view onto the canvas.
+   *
+   * Under WebXR three renders into the session's framebuffer, and the canvas
+   * simply keeps its last flat frame — the first headset session left the main
+   * menu on the monitor for the whole run. This is the standard spectator
+   * trick: with the XR path momentarily disabled, render the same scene once
+   * more to the canvas from a mono camera carrying the head's pose. It costs a
+   * third scene pass, which tethered-PC hardware — the only hardware that can
+   * reach this code — has headroom for; the program variants it needs are the
+   * same canvas-target keys `warmVrPrograms` already compiled.
+   */
+  private spectatorCam: THREE.PerspectiveCamera | null = null;
+
+  private renderSpectator() {
+    const el = this.renderer.domElement;
+    const aspect = (el.clientWidth || el.width) / Math.max(1, el.clientHeight || el.height);
+    if (!this.spectatorCam) {
+      this.spectatorCam = new THREE.PerspectiveCamera(75, aspect, this.camera.near, this.camera.far);
+    }
+    const cam = this.spectatorCam;
+    if (Math.abs(cam.aspect - aspect) > 1e-3) {
+      cam.aspect = aspect;
+      cam.updateProjectionMatrix();
+    }
+    const xrCam = this.renderer.xr.getCamera();
+    xrCam.matrixWorld.decompose(cam.position, cam.quaternion, SPEC_SCALE);
+
+    this.renderer.xr.enabled = false;
+    this.renderer.setRenderTarget(null);
+    this.renderer.render(this.scene, cam);
+    this.ui?.render(this.renderer, cam);
+    this.renderer.xr.enabled = true;
+  }
+
   async exitVR() { await this.vr?.exit(); }
 
   private vrWarm: Promise<void> | null = null;
@@ -2089,6 +2126,11 @@ export class Game {
     if (ray) {
       this.ui.setRay(ray.origin, ray.direction);
       this.ui.update();
+    } else {
+      // No tracked hand -> no ray. Leaving the last laser standing in the air
+      // (or worse, a default ray along the floor) is how "the controllers do
+      // nothing" gets misdiagnosed as a UI bug.
+      this.ui.clearRay();
     }
     const held = this.vr.triggerHeld();
     if (held && !this.vrTriggerWas) this.ui.press();
@@ -2587,6 +2629,11 @@ export class Game {
       this.updateVrUiPreview();
       this.ui.render(this.renderer, this.camera);
     }
+
+    // The monitor mirrors the head while a session runs — without this the
+    // canvas freezes on the last flat frame (the main menu), which reads as a
+    // hang to anyone watching the desk.
+    if (this.vr?.active) this.renderSpectator();
 
     this.frames++;
     const secs = (performance.now() - this.fpsT0) / 1000;
@@ -4011,8 +4058,23 @@ export class Game {
     // bolted to the skull.
     const camPos = new THREE.Vector3();
     const camDir = new THREE.Vector3();
-    this.camera.getWorldPosition(camPos);
-    this.camera.getWorldDirection(camDir);
+    /**
+     * In VR the torch is IN the hand, not near the head. The flat rig fakes a
+     * hand by lagging the head; a headset has real hands, and the first
+     * in-headset session named the head-mounted beam a bug outright. The beam
+     * sources from the tracked wand (right hand, else left) and the whole
+     * flicker/pressure machinery below runs unchanged — only the origin moved.
+     * A session with no tracked hand yet falls back to the head, which is
+     * degraded but never dark.
+     */
+    const handBeam = this.vr?.active ? this.vr.beamPose() : null;
+    if (handBeam) {
+      camPos.copy(handBeam.origin);
+      camDir.copy(handBeam.direction);
+    } else {
+      this.camera.getWorldPosition(camPos);
+      this.camera.getWorldDirection(camDir);
+    }
 
     const chasing = this.monster?.state === 'chase';
     // The brief wants the beam rock steady during an active chase. Pinning the
@@ -4022,9 +4084,18 @@ export class Game {
     // Locking the beam to the eye exactly when the brief asks for steadiness.
     const follow = chasing ? f.followLag * 2.4 : f.followLag;
 
-    this.flashlight.position.lerp(camPos.clone().add(new THREE.Vector3(0, -0.12, 0)), Math.min(1, follow * dt));
+    /**
+     * The follow-lag exists to fake a hand behind the head; a real hand must
+     * not lag itself. In VR the beam tracks the wand tightly (4x / 3x the flat
+     * gains) — a light that trails your own wrist reads as broken, not as
+     * weight — and the -0.12m "held below the eye" drop is likewise a flat-only
+     * fiction.
+     */
+    const posK = Math.min(1, follow * (handBeam ? 4 : 1) * dt);
+    const aimK = Math.min(1, follow * (handBeam ? 3 : 0.75) * dt);
+    this.flashlight.position.lerp(camPos.clone().add(new THREE.Vector3(0, handBeam ? 0 : -0.12, 0)), posK);
     const desiredTarget = camPos.clone().add(camDir.multiplyScalar(12));
-    this.flashlight.target.position.lerp(desiredTarget, Math.min(1, (follow * 0.75) * dt));
+    this.flashlight.target.position.lerp(desiredTarget, aimK);
     this.flashlight.target.updateMatrixWorld();
 
     /**

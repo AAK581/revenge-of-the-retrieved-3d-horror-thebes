@@ -261,6 +261,15 @@ export class Player {
     this.pitchObject.rotation.x = 0;
     this.feelObject.position.set(0, 0, 0);
     this.feelObject.rotation.set(0, 0, 0);
+    /**
+     * The viewmodel torch is a CHILD OF THE CAMERA — in a headset that welds
+     * it to the face, swinging with every head turn: the first in-headset
+     * session reported it as "the flashlight moves with the head". In VR the
+     * torch lives in the hand instead (the wand on the controller, beam
+     * sourced from `VrRig.beamPose`), so the head-mounted body is hidden
+     * outright rather than reparented.
+     */
+    this.viewmodel.visible = !on;
     if (!on) {
       // Returning to flat: the camera carries whatever pose the headset last wrote.
       this.camera.position.set(0, 0, 0);

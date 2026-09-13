@@ -124,6 +124,10 @@ export function menuItems(s: ScreenState): PanelItem[] {
     { kind: 'rule' },
     { kind: 'button', id: 'descend', label: 'Descend', primary: true },
     { kind: 'button', id: 'board', label: 'Highscores' },
+    // A way OUT of the session, findable without the system menu. The sign-in
+    // explainer already ends the session for its own reason; this is the same
+    // affordance for someone who simply wants their monitor back.
+    { kind: 'button', id: 'leave-vr', label: 'Exit VR' },
     ...identityFooter(s),
   ];
 }

@@ -70,6 +70,8 @@ export class VrRig {
   onEnd: (() => void) | null = null;
 
   private controllers: THREE.XRTargetRaySpace[] = [];
+  private hand: { left: THREE.XRTargetRaySpace | null; right: THREE.XRTargetRaySpace | null } =
+    { left: null, right: null };
   private tunnel: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
   private tunnelAmount = 0;
   private snapLatched = false;
@@ -100,6 +102,68 @@ export class VrRig {
     // Head-locked by construction: a child of the camera inherits the pose three
     // writes from the headset each frame.
     this.camera.add(this.tunnel);
+
+    /**
+     * Controllers are created HERE, before any session exists — the way every
+     * three example does it, and not as a style preference. three's
+     * `onInputSourcesChange` assigns each new input source to a slot by
+     * iterating the controllers that ALREADY exist, and a source that finds no
+     * free controller is dropped with a `break` and never retried. The first
+     * build called `getController` inside `enter()` after `setSession`, whose
+     * internal awaits yield to the event queue — so the wands' initial
+     * inputsourceschange could fire against an empty controller list and both
+     * hands were permanently ignored. Poses never arrived, three kept the
+     * spaces hidden, and the first in-headset session reported "no rays, no
+     * controllers" while the trigger still worked, because `triggerHeld` polls
+     * the session's gamepads directly and never goes through three.
+     *
+     * The wand meshes are children of the controller spaces, and three toggles
+     * a space's `visible` by pose availability — so a hand with no tracking
+     * shows nothing, for free, rather than a wand frozen at the floor.
+     */
+    for (let i = 0; i < 2; i++) {
+      const c = this.renderer.xr.getController(i);
+      c.addEventListener('connected', (e) => {
+        const src = e.data;
+        if (src?.handedness === 'left' || src?.handedness === 'right') this.hand[src.handedness] = c;
+        console.info(`[vr] controller ${i} connected: ${src?.handedness ?? '?'}, ${src?.targetRayMode ?? '?'}`);
+      });
+      c.addEventListener('disconnected', () => {
+        if (this.hand.left === c) this.hand.left = null;
+        if (this.hand.right === c) this.hand.right = null;
+        console.info(`[vr] controller ${i} disconnected`);
+      });
+      c.add(this.buildWand());
+      // Parented to the rig root, NOT the scene: the hands travel with the body
+      // when the stick moves it and swing with it when it snap-turns, exactly
+      // as the camera does.
+      this.player.yawObject.add(c);
+      this.controllers.push(c);
+    }
+  }
+
+  /**
+   * The visible hand: a short dark handle with an ember coal at the tip. Kept
+   * primitive on purpose — an unlit stylised wand in this palette reads as
+   * "torch" without fighting the art direction, where a detailed grey
+   * controller model would read as hardware floating in a tomb.
+   */
+  private buildWand() {
+    const g = new THREE.Group();
+    const handle = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.011, 0.015, 0.14, 10),
+      new THREE.MeshBasicMaterial({ color: 0x3a2a1c, toneMapped: false }),
+    );
+    handle.rotation.x = -Math.PI / 2; // cylinder Y axis onto the pointing axis
+    handle.position.z = 0.05; // grip sits in the fist, behind the ray origin
+    g.add(handle);
+    const tip = new THREE.Mesh(
+      new THREE.SphereGeometry(0.011, 12, 8),
+      new THREE.MeshBasicMaterial({ color: 0xc8330f, toneMapped: false }),
+    );
+    tip.position.z = -0.025;
+    g.add(tip);
+    return g;
   }
 
   static async isSupported() {
@@ -118,6 +182,9 @@ export class VrRig {
     });
     console.info(`[vr] session granted in ${Math.round(performance.now() - t0)}ms`);
     this.session = session;
+    // Controllers were created and parented in the constructor — nothing to do
+    // here, and deliberately so; see the constructor comment for the ordering
+    // bug that creating them post-setSession causes.
     await this.renderer.xr.setSession(session);
     this.enteredAt = performance.now();
     this.loggedFirstFrame = false;
@@ -144,14 +211,6 @@ export class VrRig {
         + `${Math.round(performance.now() - this.enteredAt)}ms after bind`);
     });
 
-    for (let i = 0; i < 2; i++) {
-      const c = this.renderer.xr.getController(i);
-      // Parented to the rig root, NOT the scene: the hands have to travel with
-      // the body when the stick moves it and swing with it when it snap-turns.
-      this.player.yawObject.add(c);
-      this.controllers.push(c);
-    }
-
     this.player.setVR(true);
     // Post is bypassed in VR, so the grade moves into the scene pass — see
     // vrgrade.ts. Without this the headset shows raw unmapped linear HDR, which
@@ -171,8 +230,9 @@ export class VrRig {
   private cleanup() {
     console.info(`[vr] session ended ${((performance.now() - this.enteredAt) / 1000).toFixed(1)}s after bind`
       + (this.loggedFirstFrame ? '' : ' — WITHOUT EVER RENDERING A FRAME'));
-    for (const c of this.controllers) c.parent?.remove(c);
-    this.controllers.length = 0;
+    // Controllers stay parented across sessions: three hides the spaces when
+    // their sources disconnect, and destroying them here would recreate the
+    // constructor-ordering bug on the next entry.
     this.session = null;
     this.active = false;
     this.tunnel.visible = false;
@@ -182,10 +242,30 @@ export class VrRig {
     this.onEnd?.();
   }
 
-  /** Ray for the in-world pointer: the dominant hand's target-ray space. */
+  /**
+   * Ray for the in-world pointer: the right hand, else the left, else nothing.
+   * Gated on `visible`, which three drives from pose availability — a hand
+   * with no tracking must produce NO ray, not a ray frozen at the rig origin
+   * shooting along the floor.
+   */
   pointerRay(): { origin: THREE.Vector3; direction: THREE.Vector3 } | null {
-    const c = this.controllers[1] ?? this.controllers[0];
-    if (!c) return null;
+    const c = this.hand.right ?? this.hand.left;
+    if (!c || !c.visible) return null;
+    return this.rayOf(c);
+  }
+
+  /**
+   * Where the torch beam should come from: the hand, in VR. Same hand
+   * preference as the pointer — the beam and the laser sharing an origin is
+   * what makes pointing feel like aiming the light.
+   */
+  beamPose(): { origin: THREE.Vector3; direction: THREE.Vector3 } | null {
+    const c = this.hand.right ?? this.hand.left;
+    if (!c || !c.visible) return null;
+    return this.rayOf(c);
+  }
+
+  private rayOf(c: THREE.XRTargetRaySpace) {
     const origin = new THREE.Vector3();
     const direction = new THREE.Vector3(0, 0, -1);
     c.updateWorldMatrix(true, false);
@@ -221,7 +301,8 @@ export class VrRig {
       // >1000ms here is the recompile storm back from the dead — see
       // Game.warmVrPrograms before touching anything else.
       console.info(`[vr] first frame ${Math.round(performance.now() - this.enteredAt)}ms after bind, `
-        + `${this.renderer.info.programs?.length ?? '?'} programs`);
+        + `${this.renderer.info.programs?.length ?? '?'} programs, `
+        + `hands L:${this.hand.left ? 'tracked' : 'none'} R:${this.hand.right ? 'tracked' : 'none'}`);
     }
 
     let moveX = 0, moveY = 0, turnX = 0;
@@ -370,5 +451,16 @@ export class VrRig {
     this.tunnel.geometry.dispose();
     this.tunnel.material.dispose();
     this.tunnel.parent?.remove(this.tunnel);
+    for (const c of this.controllers) {
+      c.parent?.remove(c);
+      c.traverse((o) => {
+        if (o instanceof THREE.Mesh) {
+          o.geometry.dispose();
+          (o.material as THREE.Material).dispose();
+        }
+      });
+    }
+    this.controllers.length = 0;
+    this.hand.left = this.hand.right = null;
   }
 }
