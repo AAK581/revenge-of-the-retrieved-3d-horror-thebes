@@ -31,7 +31,7 @@ import './game.css';
 import { useMemphis } from '../useMemphis';
 import MemphisGate from '../MemphisGate';
 import Scoreboard from '../Scoreboard';
-import { startRun, reportGem, reportDescent, reportCapture, abandonRun, hasRun } from '../lib/scores';
+import { startRun, reportGem, reportDescent, reportCapture, abandonRun, hasRun, getHighScores } from '../lib/scores';
 import TouchControls from './TouchControls';
 import * as vrgrade from './vrgrade';
 
@@ -296,6 +296,9 @@ export default function GameCanvas() {
   useEffect(() => {
     gameRef.current?.setIdentity(auth.signedIn, auth.displayName || null);
   }, [auth.signedIn, auth.displayName]);
+  /** Latest display name for closures created once (the VR board's "you" row). */
+  const authNameRef = useRef<string | null>(null);
+  authNameRef.current = auth.displayName || null;
 
   const enterVR = useCallback(async () => {
     const game = gameRef.current;
@@ -562,6 +565,25 @@ export default function GameCanvas() {
      * every new question a critic wants to ask.
      */
     w.__GAME__ = game;
+    /**
+     * The in-world scoreboard's data feed. The flat board is a React component
+     * that fetches on open; the VR board is game-owned geometry with no
+     * canister access, so the game asks and this answers. `authNameRef` rather
+     * than `auth.displayName` because this closure is created once at game
+     * construction and must not freeze the identity of that moment — the "you"
+     * highlight follows whoever is signed in at fetch time.
+     */
+    game.onRequestBoard = () => {
+      getHighScores()
+        .then((scores) => game.setBoard(scores.map((s, i) => ({
+          rank: i + 1,
+          name: s.name,
+          depth: s.depth,
+          gems: s.gems,
+          you: !!authNameRef.current && s.name === authNameRef.current,
+        }))))
+        .catch(() => game.setBoard([]));
+    };
     // Exposed for tools/beats/VRGRADE.json, which has to toggle the VR grade on
     // a live renderer to compare it against the flat post path on the same frame.
     w.__VRGRADE__ = vrgrade;

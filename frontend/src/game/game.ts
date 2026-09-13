@@ -1878,6 +1878,19 @@ export class Game {
   get vrActive() { return !!this.vr?.active; }
 
   /**
+   * Fired when the in-world scoreboard wants rows. The game has no canister
+   * access by design; the React layer listens and answers with `setBoard` —
+   * the same division of labour as `setIdentity`.
+   */
+  onRequestBoard: (() => void) | null = null;
+
+  setBoard(rows: vrscreens.ScoreRow[]) {
+    this.uiState.scores = rows;
+    this.uiState.boardLoading = false;
+    if (this.ui && this.vr?.active && this.uiScreen === 'board') this.setVrUiScreen('board');
+  }
+
+  /**
    * Enter immersive VR.
    *
    * Called from the flat page, and that is not a limitation to route around:
@@ -1901,12 +1914,32 @@ export class Game {
     ]);
     const ok = await this.vr.enter();
     if (ok) {
+      this.settleVrPose();
       // The UI layer is the only menu surface once the DOM is invisible.
       if (!this.ui) this.ui = new UILayer();
       this.wireVrUiSelect();
       this.syncVrScreens();
     }
     return ok;
+  }
+
+  /**
+   * Put the rig down cleanly at session start.
+   *
+   * The menu flythrough is gated off while VR is active, but entry happens
+   * mid-sweep: whatever pitch, yaw sweep and vertical bob the last flat frame
+   * wrote would otherwise be frozen into the rig and composed under every head
+   * pose for the whole session. `player.setVR` already zeroes pitch and the
+   * feel transforms; this clears the bob and stands the rig at the menu anchor
+   * facing down the corridor the flythrough was built to show.
+   */
+  private settleVrPose() {
+    this.player.yawObject.position.y = 0;
+    this.player.pitchObject.rotation.x = 0;
+    if (this.phase === 'menu' && this.menuAnchor) {
+      this.player.position.set(this.menuAnchor.x, 0, this.menuAnchor.z);
+      this.player.yawObject.rotation.y = this.menuAnchor.yaw;
+    }
   }
 
   async exitVR() { await this.vr?.exit(); }
@@ -2010,7 +2043,15 @@ export class Game {
     this.ui.onSelect = (id) => {
       if (id === 'descend') { this.beginPlay(); this.syncVrScreens(); }
       if (id === 'resume') { this.setPaused(false); this.syncVrScreens(); }
-      if (id === 'board') this.setVrUiScreen('board');
+      if (id === 'board') {
+        // Fresh rows on every open. The game cannot reach the canister itself —
+        // the React layer answers via setBoard, same division of labour as
+        // setIdentity. Without a listener the board honestly shows its empty
+        // state rather than a spinner that never resolves.
+        this.uiState.boardLoading = !!this.onRequestBoard;
+        this.setVrUiScreen('board');
+        this.onRequestBoard?.();
+      }
       if (id === 'signin') this.setVrUiScreen('signin');
       /**
        * The explainer's primary action actually ENDS the session rather than
@@ -2056,27 +2097,65 @@ export class Game {
   }
 
   /**
-   * Panels are BODY-locked, not head-locked.
+   * Menus are WORLD-anchored at open; only the HUD and the loop card follow.
    *
-   * A menu welded to the face cannot be looked away from and is deeply
-   * unpleasant; anchoring to the body's heading lets the player glance around a
-   * panel that stays put. **This is the placement decision that most needs a
-   * headset to confirm** — it is a considered default, not a verified one.
+   * The first headset test settled the placement question the code's own
+   * comment said needed a headset: the original version re-copied the head
+   * position every frame, which is head-locked in translation however
+   * body-locked its yaw was — lean and the panel retreats, glance and it
+   * glides. It read as "the menu moved with my head". A menu is now anchored
+   * ONCE when its screen opens — at the head's position and the head's yaw, so
+   * it appears squarely in front of wherever the player is actually looking —
+   * and then it is furniture: look around it, lean into it, walk past it.
+   * Re-anchored only if the body ends up >1.5m away (a pause menu must follow
+   * a player who wanders) or when the screen changes.
+   *
+   * The HUD and the loop card keep per-frame follow: a gem tally is part of
+   * the view, not part of the room, and the loop card exists across a world
+   * swap where "the room" is being replaced under it.
    */
+  private uiAnchorPos = new THREE.Vector3();
+  private uiAnchorYaw = 0;
+  private uiAnchored = false;
+
+  /** World heading the head is facing, ignoring pitch and roll. */
+  private headYawWorld() {
+    const q = new THREE.Quaternion();
+    this.camera.getWorldQuaternion(q);
+    const f = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+    return Math.atan2(-f.x, -f.z);
+  }
+
+  private anchorVrUi() {
+    this.camera.getWorldPosition(this.uiAnchorPos);
+    this.uiAnchorYaw = this.headYawWorld();
+    this.uiAnchored = true;
+  }
+
   private placeVrPanels() {
     if (!this.ui) return;
-    const yaw = this.player.yawObject.rotation.y;
-    const head = new THREE.Vector3();
-    this.camera.getWorldPosition(head);
+    const follow = this.uiScreen === 'hud' || this.uiScreen === 'loop';
+    if (follow) {
+      this.camera.getWorldPosition(this.uiAnchorPos);
+      this.uiAnchorYaw = this.player.yawObject.rotation.y;
+      this.uiAnchored = false; // a menu opened after a follow screen re-anchors
+    } else if (!this.uiAnchored) {
+      this.anchorVrUi();
+    } else {
+      const head = new THREE.Vector3();
+      this.camera.getWorldPosition(head);
+      const dx = head.x - this.uiAnchorPos.x, dz = head.z - this.uiAnchorPos.z;
+      if (dx * dx + dz * dz > 1.5 * 1.5) this.anchorVrUi();
+    }
     const off = vrscreens.screenOffset(this.uiScreen);
-    const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+    const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), this.uiAnchorYaw);
     const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
     const right = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
     for (const p of this.ui.panels) {
-      p.mesh.position.copy(head)
+      p.mesh.position.copy(this.uiAnchorPos)
         .addScaledVector(fwd, this.uiDistance)
         .addScaledVector(right, off.x);
-      p.mesh.position.y = head.y + off.y;
+      p.mesh.position.y = this.uiAnchorPos.y + off.y;
       p.mesh.quaternion.copy(q);
       p.mesh.updateMatrixWorld(true);
     }
@@ -2163,6 +2242,10 @@ export class Game {
 
   private setVrUiScreen(name: vrscreens.ScreenName) {
     if (!this.ui) return;
+    // A NEW screen re-anchors to wherever the head is looking now; the same
+    // screen rebuilt in place (a slider redraw, board rows arriving) must NOT
+    // jump to the current gaze — the player may have looked away mid-load.
+    if (name !== this.uiScreen) this.uiAnchored = false;
     this.ui.clear();
     this.uiScreen = name;
     this.uiDistance = name === 'board' ? vrscreens.BOARD_DISTANCE : vrscreens.SCREEN_DISTANCE;
@@ -2420,7 +2503,15 @@ export class Game {
       // catchPlayer(), NOT a per-frame check. See the comment there: sampling
       // performance.now() once per rendered frame collapsed the one-second beat
       // to nothing whenever the catch frame was expensive.
-      if (this.phase === 'menu') this.updateMenuCamera(frameDt, elapsed);
+      /**
+       * The flythrough must NOT drive the rig while a session owns the head.
+       * It writes yaw sweep, pitch and a vertical bob every frame; in a headset
+       * those compose under the head pose, so the world glides and tilts with
+       * no vestibular counterpart — first headset test read it as "the menu
+       * moved with my head", and it is also a straight nausea source.
+       * `enterVR` settles the rig at the anchor once instead.
+       */
+      if (this.phase === 'menu' && !this.vr?.active) this.updateMenuCamera(frameDt, elapsed);
     }
 
     this.world.update(frameDt, elapsed);
