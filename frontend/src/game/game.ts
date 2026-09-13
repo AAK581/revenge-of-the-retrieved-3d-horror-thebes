@@ -14,7 +14,7 @@ import { buildWorld, applyElevationFog, type WorldBuild } from './world';
 import { buildPost, type PostChain } from './post';
 import { Player } from './player';
 import { VrRig, type VrMove } from './vr';
-import { installVrGrade } from './vrgrade';
+import { installVrGrade, setVrGrade } from './vrgrade';
 import { UILayer } from './vrui';
 import * as vrscreens from './vrscreens';
 import { Monster } from './monster';
@@ -661,7 +661,40 @@ export class Game {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    /**
+     * `PCFShadowMap`, not `PCFSoftShadowMap` — and this is a rename, not a
+     * downgrade.
+     *
+     * three r185 removed `SHADOWMAP_TYPE_PCF_SOFT` entirely. `WebGLShadowMap`
+     * checks for the old constant on its first render, logs
+     * "PCFSoftShadowMap has been deprecated. Using PCFShadowMap instead." and
+     * **overwrites `this.type`** (three.module.js:9148-9152). So this line has
+     * been requesting a mode that does not exist and silently getting PCF for
+     * some time; asking for it plainly is the honest version of what already runs.
+     *
+     * The no-visual-change claim rests on that SOURCE READ, not on a pixel diff.
+     * The override runs at the top of every `render()` call, so `this.type` was
+     * already `PCFShadowMap` from the first frame either way and the only real
+     * difference is one warning that no longer fires. A pixel diff cannot show
+     * this cheaply anyway: the maze seed is `Date.now()`, so two builds render two
+     * different corridors — an attempt to diff across this change reported 543,544
+     * changed pixels, every one of them a different maze. Use `?seed=` if a paired
+     * frame comparison is ever genuinely needed here.
+     *
+     * The replacement is not the old cheap PCF either: r185's is hardware
+     * `sampler2DShadow` comparison plus a 5-tap Vogel disk rotated per-pixel by
+     * interleaved gradient noise — a better filter than the fixed-pattern blur it
+     * replaced.
+     *
+     * Softness now lives on `light.shadow.radius` (`shadowRadius * texelSize` is
+     * the disk radius), which this project has never set, so it sits at three's
+     * default of 1 — a one-texel disk. Raising it is FREE, since the tap count is
+     * fixed at 5 regardless. It is deliberately left alone anyway: a measured
+     * sweep of 1/3/6/10 against a zero noise floor moved 552 pixels out of 921,600
+     * (0.06%, max delta 0.067) and was indistinguishable by eye. See the shadow
+     * note in PROGRESS §4 before spending time here.
+     */
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = CFG.render.exposure;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -742,6 +775,10 @@ export class Game {
 
     this.events.onLoadProgress(1, 'Ready');
     this.setPhase('menu');
+    // Compile the VR shader variants while the player is still reading the menu
+    // — see warmVrPrograms for why entering a session cold ends it. Gated on
+    // support so phones and headsetless desktops never pay for it.
+    void VrRig.isSupported().then((ok) => { if (ok) void this.warmVrPrograms(); });
     (window as any).__READY__ = true;
   }
 
@@ -1851,6 +1888,17 @@ export class Game {
    */
   async enterVR() {
     if (!this.vr) return false;
+    /**
+     * The warm normally finished at the menu; this await is the guard for a
+     * click that beats it. Capped, because a compile that never settles must
+     * degrade to the old behaviour rather than kill the button — and capped
+     * BELOW Chrome's ~5s transient-activation window, since `requestSession`
+     * still needs the click's user activation to be alive when it runs.
+     */
+    await Promise.race([
+      this.warmVrPrograms(),
+      new Promise((res) => setTimeout(res, 4000)),
+    ]);
     const ok = await this.vr.enter();
     if (ok) {
       // The UI layer is the only menu surface once the DOM is invisible.
@@ -1862,6 +1910,62 @@ export class Game {
   }
 
   async exitVR() { await this.vr?.exit(); }
+
+  private vrWarm: Promise<void> | null = null;
+
+  /**
+   * Compile the VR shader program variants BEFORE any session exists.
+   *
+   * This is the fix for the first headset test, where the Cosmos switched to
+   * Chrome for a few seconds and then fell back to SteamVR Home with a clean
+   * console. Nothing errored — the first XR frame was simply SECONDS late, and
+   * a WebXR client that submits no frames at session start is exactly what the
+   * runtime abandons.
+   *
+   * Why the first frame was late, from a source read of three r185, not
+   * conjecture: the program cache key includes `toneMapping`
+   * (three.module.js:7857), and that parameter is `renderer.toneMapping` only
+   * when rendering to the canvas or to an XR target (7553) — for the offscreen
+   * target the flat post chain uses every frame it is forced to NoToneMapping.
+   * So every cached program was compiled WITHOUT tone mapping, and the first
+   * frame after `setVrGrade(on)` recompiled the whole visible scene on the main
+   * thread. Measured by `tools/vr-entry-stall.mjs`: 13 fresh programs, a 15.6s
+   * first frame under swiftshader against a 2.7s warm control. A real GPU
+   * compiles faster than swiftshader, but 13 lit-and-shadowed programs through
+   * ANGLE's GLSL->HLSL path is still seconds — and it only has to beat the
+   * runtime's patience once to read as "VR doesn't work".
+   *
+   * `compileAsync` compiles the EXACT keys the XR frame will request: a null
+   * target takes `renderer.toneMapping` like an XR target does, and the XR
+   * target's colorSpace is `renderer.outputColorSpace` (14319), same as the
+   * canvas. KHR_parallel_shader_compile keeps the menu responsive while the
+   * driver churns. Variants persist per material (`materialProperties.programs`
+   * is a Map by cache key), so one warm covers every entry/exit for the life of
+   * the materials. The in-world UI panels are NOT warmed — they are built lazily
+   * on first entry — but they are unlit canvas-texture quads, milliseconds not
+   * seconds.
+   *
+   * Idempotent; the promise is cached, not re-run.
+   */
+  warmVrPrograms(): Promise<void> {
+    if (!this.vrWarm) {
+      this.vrWarm = (async () => {
+        const r = this.renderer;
+        const prevTone = r.toneMapping;
+        const prevExposure = r.toneMappingExposure;
+        const t0 = performance.now();
+        setVrGrade(r, true);
+        try {
+          await r.compileAsync(this.scene, this.camera);
+          console.info(`[vr] warm: ${r.info.programs?.length} programs ready in ${Math.round(performance.now() - t0)}ms`);
+        } finally {
+          r.toneMapping = prevTone;
+          r.toneMappingExposure = prevExposure;
+        }
+      })();
+    }
+    return this.vrWarm;
+  }
 
   /**
    * Map game phase onto the in-world panel that should be showing.

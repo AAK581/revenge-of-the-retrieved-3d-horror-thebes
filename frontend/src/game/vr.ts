@@ -74,6 +74,15 @@ export class VrRig {
   private tunnelAmount = 0;
   private snapLatched = false;
   private move: VrMove = { forward: 0, strafe: 0, sprint: false };
+  /**
+   * Session black box. The first headset test failed with a CLEAN console — the
+   * session died of lateness, not of an error, and there was nothing to read
+   * afterwards. These logs put a timestamped record of granted / bound / first
+   * frame / ended in the desktop console, so the next failure names the stage
+   * it stopped at instead of leaving nothing.
+   */
+  private enteredAt = 0;
+  private loggedFirstFrame = false;
 
   constructor(
     private renderer: THREE.WebGLRenderer,
@@ -103,11 +112,17 @@ export class VrRig {
     const xr = (navigator as Navigator & { xr?: XRSystem }).xr;
     if (!xr || this.session) return false;
 
+    const t0 = performance.now();
     const session = await xr.requestSession('immersive-vr', {
       optionalFeatures: ['local-floor', 'bounded-floor'],
     });
+    console.info(`[vr] session granted in ${Math.round(performance.now() - t0)}ms`);
     this.session = session;
     await this.renderer.xr.setSession(session);
+    this.enteredAt = performance.now();
+    this.loggedFirstFrame = false;
+    console.info(`[vr] renderer bound in ${Math.round(this.enteredAt - t0)}ms, `
+      + `${this.renderer.info.programs?.length ?? '?'} programs cached`);
 
     for (let i = 0; i < 2; i++) {
       const c = this.renderer.xr.getController(i);
@@ -134,6 +149,8 @@ export class VrRig {
   }
 
   private cleanup() {
+    console.info(`[vr] session ended ${((performance.now() - this.enteredAt) / 1000).toFixed(1)}s after bind`
+      + (this.loggedFirstFrame ? '' : ' — WITHOUT EVER RENDERING A FRAME'));
     for (const c of this.controllers) c.parent?.remove(c);
     this.controllers.length = 0;
     this.session = null;
@@ -178,6 +195,14 @@ export class VrRig {
   update(dt: number): VrMove {
     this.move = { forward: 0, strafe: 0, sprint: false };
     if (!this.active) return this.move;
+
+    if (!this.loggedFirstFrame) {
+      this.loggedFirstFrame = true;
+      // >1000ms here is the recompile storm back from the dead — see
+      // Game.warmVrPrograms before touching anything else.
+      console.info(`[vr] first frame ${Math.round(performance.now() - this.enteredAt)}ms after bind, `
+        + `${this.renderer.info.programs?.length ?? '?'} programs`);
+    }
 
     let moveX = 0, moveY = 0, turnX = 0;
     for (const src of this.inputSources()) {
