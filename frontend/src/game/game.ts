@@ -2332,7 +2332,28 @@ export class Game {
       this.uiAnchorYaw = this.player.yawObject.rotation.y;
       this.uiAnchored = false; // a menu opened after a follow screen re-anchors
     } else if (!this.uiAnchored) {
-      this.anchorVrUi();
+      /**
+       * Anchor only from a POSED head. `updateVr` runs before `render()`, and
+       * three writes the XR viewer pose into `this.camera` only during render
+       * (WebGLRenderer: `xr.updateCamera(camera)`), so on the first session
+       * frames the camera still sits at the rig origin — `player.setVR(true)`
+       * zeroed the 1.68m eye offset in favour of the local-floor pose that
+       * hasn't arrived yet. Latching then put the first headset test's menu at
+       * FLOOR level, half of it below the user's feet. The sim battery cannot
+       * see this class: it fakes everything except the pose plumbing, so its
+       * "head" is the unposed camera and the placement is self-consistent.
+       */
+      const frame = this.renderer.xr.getFrame();
+      const ref = this.renderer.xr.getReferenceSpace();
+      if (frame && ref && frame.getViewerPose(ref)) {
+        this.renderer.xr.updateCamera(this.camera);
+        this.anchorVrUi();
+      } else {
+        // Pre-pose frames: place provisionally at whatever the camera is, but
+        // do NOT latch — the real anchor happens on the first posed frame.
+        this.camera.getWorldPosition(this.uiAnchorPos);
+        this.uiAnchorYaw = this.headYawWorld();
+      }
     } else {
       const head = new THREE.Vector3();
       this.camera.getWorldPosition(head);
