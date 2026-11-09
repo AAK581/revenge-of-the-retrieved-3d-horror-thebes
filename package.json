@@ -5,6 +5,6 @@
   "type": "module",
   "description": "Dev-side tooling: headless capture harness, asset pipeline, progress page. Not shipped to the asset canister.",
   "devDependencies": {
-    "playwright": "^1.62.1"
+    "playwright": "^1.64.1"
   }
 }
