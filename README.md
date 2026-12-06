@@ -39,8 +39,10 @@ Sign-in is **optional**. Anonymous play works exactly the same; it simply is not
 counted.
 
 Signing in uses a **Memphis passkey** — no password, and no external wallet to
-connect. Pick a name ending in `.thebes`, register a passkey, then choose a
-public username for the board.
+connect. Pick a name ending in `.thebes`; a new name gets two keys, as Memphis
+requires — a 12-word recovery phrase you write down (shown first) and a passkey
+on this device. Then choose a public username for the board. On a device
+without the passkey, sign in with the name and the recovery phrase.
 
 > Passkeys are bound to the gateway origin, so **sign-in does not work on
 > `localhost`**. Deploy first, then sign in there.
